@@ -19,13 +19,23 @@ LOG_DIR = os.path.expanduser("~/.cache/tv-cast")
 
 PENDING, ACTIVE, DONE, FAILED = range(4)
 
-# label, width, height, fps, kbit/s (video) or JPEG quality (live), mode
-QUALITIES = [
-    ("Smooth video — exactly 2 s behind (recommended)", 1280, 720, 30, 6000, "video"),
-    ("Live — no delay, but jerky video (~11 fps on this TV)", 1280, 720, 30, 90, "live"),
-    ("Live — no delay, lighter pictures", 1280, 720, 30, 70, "live"),
-    ("Smooth video 1080p — exactly 2 s behind, may stutter", 1920, 1080, 30, 10000, "video"),
+# title, subtitle, icon, width, height, fps, kbit/s (video) or JPEG quality (live), mode
+MODES = [
+    ("Smooth video", "For films and videos · TV is 2 s behind",
+     "video-x-generic-symbolic", 1280, 720, 30, 6000, "video"),
+    ("Live", "No delay · sharp full-HD text, quick when scrolling",
+     "media-record-symbolic", 1920, 1080, 30, 90, "live"),
 ]
+
+CSS = b"""
+.status-card { padding: 18px; }
+.status-icon { border-radius: 999px; padding: 14px; background: alpha(currentColor, .08); }
+.status-icon.casting { background: alpha(@success_color, .18); color: @success_color; }
+.status-icon.busy { background: alpha(@accent_color, .15); color: @accent_color; }
+.status-icon.failed { background: alpha(@error_color, .15); color: @error_color; }
+.live-dot { color: #e01b24; }
+.status-title { font-size: 1.35em; font-weight: 800; }
+"""
 
 OUTPUTS = [("Laptop speakers", "laptop"), ("TV speakers", "tv"), ("Bluetooth", "bluetooth")]
 MATCH_MS = round(netcast.DELAY * 1000)          # sound delay that matches the TV picture
@@ -109,26 +119,61 @@ class Window(Adw.ApplicationWindow):
 
     # ------------------------------------------------------------ UI
     def build_ui(self):
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS, -1)
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        st = load_settings()
+
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
-        self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Search again")
+        self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Search for TVs again")
         self.refresh_btn.connect("clicked", lambda *_: self.scan())
         header.pack_start(self.refresh_btn)
         toolbar.add_top_bar(header)
         scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
-        clamp = Adw.Clamp(maximum_size=560)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
-                      margin_top=24, margin_bottom=24, margin_start=16, margin_end=16)
+        clamp = Adw.Clamp(maximum_size=520)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24,
+                      margin_top=18, margin_bottom=24, margin_start=16, margin_end=16)
 
-        box.append(Gtk.Image(icon_name="video-display-symbolic", pixel_size=72))
-        title = Gtk.Label(label="TV Cast")
-        title.add_css_class("title-1")
-        box.append(title)
-        self.message = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER,
+        # -- status card: what is happening right now, and the Stop button
+        card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        card.add_css_class("card")
+        card.add_css_class("status-card")
+        self.status_icon = Gtk.Image(icon_name="video-display-symbolic", pixel_size=36,
+                                     valign=Gtk.Align.CENTER)
+        self.status_icon.add_css_class("status-icon")
+        card.append(self.status_icon)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                        valign=Gtk.Align.CENTER, hexpand=True)
+        self.status_title = Gtk.Label(label="Ready to cast", xalign=0, wrap=True)
+        self.status_title.add_css_class("status-title")
+        texts.append(self.status_title)
+        self.message = Gtk.Label(xalign=0, wrap=True,
                                  label="Turn the TV on. It shows up below when it's on the same Wi-Fi.")
-        box.append(self.message)
+        self.message.add_css_class("dim-label")
+        texts.append(self.message)
+        card.append(texts)
+        self.stop_btn = Gtk.Button(label="Stop", valign=Gtk.Align.CENTER, visible=False)
+        self.stop_btn.add_css_class("destructive-action")
+        self.stop_btn.add_css_class("pill")
+        self.stop_btn.connect("clicked", lambda *_: self.stop_cast("Casting stopped."))
+        card.append(self.stop_btn)
+        box.append(card)
 
-        self.tv_group = Adw.PreferencesGroup(title="TVs on your Wi-Fi")
+        # -- progress while starting
+        self.steps = [
+            Step("Screen sharing", "GNOME asks once which screen to share"),
+            Step("Open on the TV", "The first time, press OK on the TV remote to allow TV Cast"),
+            Step("Picture on TV", "Your screen appears on the TV"),
+        ]
+        self.progress = Adw.PreferencesGroup(title="Steps", visible=False)
+        for step in self.steps:
+            self.progress.add(step.row)
+        box.append(self.progress)
+
+        # -- TVs
+        self.tv_group = Adw.PreferencesGroup(title="Choose your TV")
         self.searching_row = Adw.ActionRow(title="Searching…", subtitle="Make sure the TV is switched on")
         self.search_spin = Gtk.Spinner(spinning=True)
         self.searching_row.add_prefix(self.search_spin)
@@ -136,19 +181,31 @@ class Window(Adw.ApplicationWindow):
         self.tv_rows = []
         box.append(self.tv_group)
 
-        opts = Adw.PreferencesGroup(title="Options")
-        self.quality = Adw.ComboRow(title="Picture quality",
-                                    model=Gtk.StringList.new([q[0] for q in QUALITIES]))
-        opts.add(self.quality)
-        self.opts_group = opts
-        box.append(opts)
+        # -- picture: only two choices
+        self.opts_group = Adw.PreferencesGroup(title="Picture")
+        self.mode_checks = []
+        saved = st.get("mode", "video")
+        for title, subtitle, icon, *_rest, mode in MODES:
+            row = Adw.ActionRow(title=title, subtitle=subtitle, activatable=True)
+            img = Gtk.Image(icon_name=icon)
+            if mode == "live":
+                img.add_css_class("live-dot")
+            row.add_prefix(img)
+            check = Gtk.CheckButton(valign=Gtk.Align.CENTER, active=(mode == saved))
+            if self.mode_checks:
+                check.set_group(self.mode_checks[0])
+            check.connect("toggled", self._mode_changed)
+            row.add_suffix(check)
+            row.set_activatable_widget(check)
+            self.opts_group.add(row)
+            self.mode_checks.append(check)
+        if not any(c.get_active() for c in self.mode_checks):
+            self.mode_checks[0].set_active(True)
+        box.append(self.opts_group)
 
-        # sound: where it plays; the picture and sound stay a fixed 2 s behind the laptop
-        st = load_settings()
-        sound = Adw.PreferencesGroup(
-            title="Sound", sensitive=audio.available(),
-            description=(f"Sound and picture are both exactly {netcast.DELAY:g} s behind the laptop."
-                         if audio.available() else "Needs pactl, pw-record and pw-play"))
+        # -- sound
+        sound = Adw.PreferencesGroup(title="Sound", sensitive=audio.available())
+        self.sound_group = sound
         self.outputs = OUTPUTS
         self.bluetooth_devices = audio.bluetooth_sinks()
         self.output = Adw.ComboRow(title="Sound plays on", model=Gtk.StringList.new([x[0] for x in self.outputs]))
@@ -163,40 +220,60 @@ class Window(Adw.ApplicationWindow):
         self.bluetooth_output.connect("notify::selected", self._bluetooth_changed)
         sound.add(self.bluetooth_output)
         box.append(sound)
+        self._update_sound_note()
 
-        self.steps = [
-            Step("Screen sharing", "GNOME asks once which screen to share"),
-            Step("Open on the TV", "The first time, press OK on the TV remote to allow TV Cast"),
-            Step("Picture on TV", "Your screen appears on the TV"),
-        ]
-        self.progress = Adw.PreferencesGroup(title="Progress", visible=False)
-        for s in self.steps:
-            self.progress.add(s.row)
-        box.append(self.progress)
-
-        self.stop_btn = Gtk.Button(label="Stop casting", halign=Gtk.Align.CENTER, visible=False)
-        self.stop_btn.add_css_class("destructive-action")
-        self.stop_btn.add_css_class("pill")
-        self.stop_btn.connect("clicked", lambda *_: self.stop_cast("Casting stopped."))
-        box.append(self.stop_btn)
-
-        hint = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER,
-                         label="Tip: press OK on the TV remote once for full screen. "
-                               "Pick where the sound plays under Options. The smooth-video picture "
-                               f"and sound are both {netcast.DELAY:g} s behind the laptop.")
-        hint.add_css_class("dim-label")
-        hint.add_css_class("caption")
-        box.append(hint)
-
+        # -- technical details (log)
         self.textview = Gtk.TextView(editable=False, monospace=True, cursor_visible=False,
-                                     wrap_mode=Gtk.WrapMode.CHAR)
-        box.append(Gtk.Expander(label="Technical details",
-                                child=Gtk.ScrolledWindow(min_content_height=200, child=self.textview)))
+                                     wrap_mode=Gtk.WrapMode.CHAR, top_margin=8, bottom_margin=8,
+                                     left_margin=8, right_margin=8)
+        details = Gtk.Expander(label="Technical details",
+                               child=Gtk.ScrolledWindow(min_content_height=200, child=self.textview,
+                                                        margin_top=8))
+        details.add_css_class("dim-label")
+        box.append(details)
 
         clamp.set_child(box)
         scroll.set_child(clamp)
         toolbar.set_content(scroll)
         self.set_content(toolbar)
+        self.set_status("idle")
+
+    def _mode(self):
+        """The selected picture mode (a MODES entry)."""
+        for check, mode in zip(self.mode_checks, MODES):
+            if check.get_active():
+                return mode
+        return MODES[0]
+
+    def _mode_changed(self, check):
+        if check.get_active():
+            save_settings(mode=self._mode()[-1])
+            self._update_sound_note()
+
+    def _update_sound_note(self):
+        if not audio.available():
+            note = "Needs pactl, parec and pacat (install.sh installs them)."
+        elif self._mode()[-1] == "live":
+            note = "With Live, sound plays on the laptop or Bluetooth (the TV can't keep up)."
+        else:
+            note = f"Sound is held {netcast.DELAY:g} s back so it matches the TV picture."
+        self.sound_group.set_description(note)
+
+    def set_status(self, kind, title=None):
+        """Update the status card: idle | busy | casting | failed."""
+        icons = {"idle": "video-display-symbolic", "busy": "network-wireless-symbolic",
+                 "casting": "emblem-ok-symbolic", "failed": "dialog-warning-symbolic"}
+        titles = {"idle": "Ready to cast", "busy": "Connecting…",
+                  "casting": "Casting", "failed": "Casting stopped"}
+        for c in ("busy", "casting", "failed"):
+            self.status_icon.remove_css_class(c)
+        if kind != "idle":
+            self.status_icon.add_css_class(kind)
+        self.status_icon.set_from_icon_name(icons[kind])
+        self.status_title.set_label(title or titles[kind])
+        busy = kind in ("busy", "casting")
+        self.stop_btn.set_visible(busy)
+        self.tv_group.set_visible(not busy)
 
     def say(self, text):
         self.message.set_label(text)
@@ -256,13 +333,14 @@ class Window(Adw.ApplicationWindow):
                 self.searching_row.set_title("No TV found yet")
         for tv in self.tvs:
             sub = tv["ip"] + ("  ·  not answering right now" if tv.get("missing") else "")
-            row = Adw.ActionRow(title=tv["name"], subtitle=sub, use_markup=False)
+            row = Adw.ActionRow(title=tv["name"], subtitle=sub, use_markup=False, activatable=True)
             row.add_prefix(Gtk.Image(icon_name="video-display-symbolic"))
             btn = Gtk.Button(label="Cast", valign=Gtk.Align.CENTER)
             btn.add_css_class("suggested-action")
             btn.connect("clicked", lambda _b, t=tv: self.start_cast(t))
             btn.set_sensitive(self.phase == "idle")
             row.add_suffix(btn)
+            row.set_activatable_widget(btn)      # clicking anywhere on the row casts
             self.tv_group.add(row)
             self.tv_rows.append(row)
 
@@ -276,7 +354,7 @@ class Window(Adw.ApplicationWindow):
         for s in self.steps:
             s.set(PENDING)
         self.progress.set_visible(True)
-        self.stop_btn.set_visible(True)
+        self.set_status("busy", f"Connecting to {tv['name']}…")
         self.tv_group.set_sensitive(False)
         self.opts_group.set_sensitive(False)
         self.output.set_sensitive(False)
@@ -290,7 +368,7 @@ class Window(Adw.ApplicationWindow):
     def on_screen_ready(self, fd, node):
         if self.phase != "starting":
             return
-        _, w, h, fps, rate, mode = QUALITIES[self.quality.get_selected()]
+        _title, _sub, _icon, w, h, fps, rate, mode = self._mode()
         self.server = netcast.CastServer(self.log, lambda ev, d: GLib.idle_add(self.on_event, ev, d))
         self.server.mode = mode
         if mode == "live":
@@ -338,10 +416,40 @@ class Window(Adw.ApplicationWindow):
     def _output_changed(self, *_):
         self.bluetooth_output.set_visible(self._output_kind() == "bluetooth")
         save_settings(output=self._output())
+        self._switch_sound()
 
     def _bluetooth_changed(self, *_):
         if self._output_kind() == "bluetooth":
             save_settings(output=self._output())
+            self._switch_sound()
+
+    def _switch_sound(self):
+        """Move the sound to the newly picked output while casting."""
+        if self.phase != "casting" or not self.server or getattr(self, "_switching", False):
+            return
+        if self._output() == getattr(self, "sound_choice", None):
+            return
+        self._switching = True
+        try:
+            mode = self.server.mode
+            was_tv = getattr(self, "sound_out", "laptop") == "tv"
+            if self.route:
+                self.route.stop()
+                self.route = None
+            self._route_sound(mode)
+            now_tv = self.sound_out == "tv"
+            if was_tv != now_tv:
+                self.server.set_tv_sound(audio.MONITOR if now_tv else None)
+            names = {"laptop": "the laptop", "tv": "the TV"}
+            where = names.get(self.sound_out) or self.bluetooth_output.get_selected_item().get_string()
+            if self._output_kind() == "tv" and self.sound_out != "tv":
+                self.say("With Live, the TV can't play the sound, so it stays on the laptop.")
+            elif was_tv != now_tv:
+                self.say(f"Sound now plays on {where}. The TV picture reconnects for a moment.")
+            else:
+                self.say(f"Sound now plays on {where}.")
+        finally:
+            self._switching = False
 
     def _refresh_bluetooth_devices(self):
         """Refresh the device sub-menu after a Bluetooth device changes state."""
@@ -351,7 +459,7 @@ class Window(Adw.ApplicationWindow):
         self.bluetooth_devices = audio.bluetooth_sinks()
         self.bluetooth_output.set_model(Gtk.StringList.new(self._bluetooth_names()))
         self.bluetooth_output.set_selected(self._bluetooth_index(current))
-        self.bluetooth_output.set_sensitive(bool(self.bluetooth_devices) and self.phase == "idle")
+        self.bluetooth_output.set_sensitive(bool(self.bluetooth_devices) and self.phase in ("idle", "casting"))
 
     @staticmethod
     def _selected_sink(output):
@@ -362,6 +470,7 @@ class Window(Adw.ApplicationWindow):
         # show the picture immediately and therefore cannot use the delayed sound.
         ms = 0 if mode == "live" else MATCH_MS
         out = self._output() if audio.available() else "laptop"
+        self.sound_choice = out
         if not audio.available():
             ms = 0
         self.sound_mode = mode
@@ -390,7 +499,10 @@ class Window(Adw.ApplicationWindow):
         if getattr(self, "sound_out", "laptop") != "tv":
             return
         self.sound_out = "laptop"
+        self.sound_choice = "laptop"
         self.log(f"Sound: {why} — playing it on the laptop instead")
+        if self.server:
+            self.server.set_tv_sound(None)
         if self.route:
             self.route.stop()
         self.route = None
@@ -457,7 +569,11 @@ class Window(Adw.ApplicationWindow):
                    "live, no delay" if self.server and self.server.mode == "live" else
                    "picture mode (TV can't play live video)")
             self.steps[2].set(DONE, f"On the TV · {how}")
-            self.say("Your screen is on the TV.")
+            self.set_status("casting", f"Casting to {self.tv['name']}")
+            self.output.set_sensitive(True)          # sound can be moved while casting
+            self.bluetooth_output.set_sensitive(bool(self.bluetooth_devices))
+            self.say("Your screen is on the TV. If the browser bar is still showing, "
+                     "press OK on the TV remote once.")
             if not getattr(self, "fs_tried", False):
                 self.fs_tried = True
                 threading.Thread(target=self._make_fullscreen, daemon=True).start()
@@ -493,6 +609,11 @@ class Window(Adw.ApplicationWindow):
             self.log("TV did not go full screen — press OK on the TV remote once")
 
     def _tv_gone(self):
+        # The TV's video connection dropped. That often just means Wi-Fi hiccuped and the
+        # TV page is reconnecting, so keep casting while the TV is still talking to us.
+        # Stop only when the TV has been completely silent for 30 s (browser closed / TV off).
+        if self.server and self.tv and self.server.heard_from(self.tv["ip"], 30):
+            return True     # check again in 8 s
         self.left_timer = None
         self.stop_cast("The TV stopped showing the screen (browser closed or TV off).", close_tv=False)
         return False
@@ -524,7 +645,7 @@ class Window(Adw.ApplicationWindow):
         for s in self.steps:
             if s.state == ACTIVE:
                 s.set(PENDING)
-        self.stop_btn.set_visible(False)
+        self.set_status("failed" if failed else "idle")
         self.tv_group.set_sensitive(True)
         self.opts_group.set_sensitive(True)
         self.output.set_sensitive(True)
@@ -551,3 +672,7 @@ class App(Adw.Application):
 
 def main():
     App().run(None)
+
+
+if __name__ == "__main__":
+    main()

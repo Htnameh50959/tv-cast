@@ -33,6 +33,9 @@ from lg_handshake import REGISTRATION_PAYLOAD  # noqa: E402
 Gst.init(None)
 
 PORT = 8090
+LIVE_FAST_QUALITY = 75   # live mode, busy screen: small pictures that arrive fast
+LIVE_BUSY = 3            # live mode: this many changes within LIVE_BUSY_WINDOW s = "busy screen"
+LIVE_BUSY_WINDOW = 0.3   # (typing stays sharp; scrolling, video and dragging count as busy)
 DELAY = 2.0     # seconds the TV picture is held behind the laptop screen (smooth video modes)
 KEY_FILE = os.path.expanduser("~/.config/tv-cast/lg-client-key")
 LAST_TV_FILE = os.path.expanduser("~/.config/tv-cast/last-tv.json")
@@ -200,7 +203,14 @@ function full(){var d=document.documentElement;
 document.addEventListener('keydown',full);document.addEventListener('click',full);
 function fsrep(){beacon('screen&fs='+((document.fullscreenElement||document.webkitFullscreenElement)?1:0)+'&ww='+window.innerWidth+'x'+window.innerHeight);}
 document.addEventListener('fullscreenchange',fsrep);document.addEventListener('webkitfullscreenchange',fsrep);window.addEventListener('resize',fsrep);
-function retry(){setTimeout(function(){location.reload();},1500);}
+var retrying=false;
+// Reload the page, but only once the laptop answers again: reloading while Wi-Fi is down
+// leaves the TV on the browser's error page and the cast never comes back.
+function retry(){if(retrying)return;retrying=true;note('Reconnecting&hellip;');
+ (function ping(){var x=new XMLHttpRequest();x.timeout=3000;
+  x.onload=function(){if(x.status==200)location.reload();else setTimeout(ping,1500);};
+  x.onerror=x.ontimeout=function(){setTimeout(ping,1500);};
+  try{x.open('GET','/hello?ping&t='+Date.now());x.send();}catch(e){setTimeout(ping,1500);}})();}
 function mjpeg(){
  v.style.display='none';var i=document.createElement('img');document.body.appendChild(i);
  i.onload=function(){hide();};i.onerror=retry;i.src='/mjpeg?'+Date.now();beacon('mjpeg');
@@ -211,10 +221,14 @@ function live(){
  v.style.display='none';
  var a=[document.createElement('img'),document.createElement('img')],cur=0,started=false,id=Math.random().toString(36).slice(2),seq=0,shown=0,fails=0;
  a[0].style.visibility=a[1].style.visibility='hidden';document.body.appendChild(a[0]);document.body.appendChild(a[1]);
- function next(){var n=a[1-cur];n.src='/frame?c='+id+'&i='+(seq++);}
- a[0].onload=a[1].onload=function(){var n=a[1-cur];n.style.visibility='visible';a[cur].style.visibility='hidden';cur=1-cur;shown++;fails=0;
+ var hang=null,lastOk=Date.now();
+ function next(){clearTimeout(hang);var n=a[1-cur];
+  hang=setTimeout(function(){fails++;next();},5000);   // no answer in 5 s: ask again
+  n.src='/frame?c='+id+'&i='+(seq++);}
+ setInterval(function(){if(Date.now()-lastOk>15000)retry();},3000);
+ a[0].onload=a[1].onload=function(){clearTimeout(hang);lastOk=Date.now();var n=a[1-cur];n.style.visibility='visible';a[cur].style.visibility='hidden';cur=1-cur;shown++;fails=0;
   if(!started){started=true;hide();beacon('mjpeg');}next();};
- a[0].onerror=a[1].onerror=function(){if(++fails>20){retry();return;}setTimeout(next,100);};
+ a[0].onerror=a[1].onerror=function(){clearTimeout(hang);if(++fails>20){retry();return;}setTimeout(next,100);};
  setInterval(function(){beacon('stats&shown_fps='+(shown/3).toFixed(1));shown=0;},3000);
  next();
 }
@@ -250,13 +264,19 @@ function mse(){
   var x=new XMLHttpRequest();
   if(window.fetch&&window.ReadableStream){
    fetch('/live?'+Date.now()).then(function(r){var rd=r.body.getReader();
-    function pump(){rd.read().then(function(c){if(c.done){retry();return;}q.push(c.value);feed();pump();},retry);}
+    function pump(){rd.read().then(function(c){if(c.done){retry();return;}lastData=Date.now();q.push(c.value);feed();pump();},retry);}
     pump();},retry);
   }else{beacon('no-fetch');mjpeg();}
  });
  // Hold the picture exactly DELAY seconds behind the laptop screen.
  // The laptop tells us its clock and the wall-clock capture time of media time 0 (/clock),
  // so  delay = laptop_now - (moff + video.currentTime).
+ var lastData=Date.now(),lastMove=Date.now(),lastT=-1;
+ setInterval(function(){
+  if(v.currentTime!==lastT){lastT=v.currentTime;lastMove=Date.now();}
+  if(Date.now()-lastData>8000){beacon('stalled&what=data');retry();}
+  else if(started&&!v.paused&&Date.now()-lastMove>10000){beacon('stalled&what=picture');retry();}
+ },2000);
  var started=false,jumps=0,waits=0,DELAY=__DELAY__,coff=null,moff=null,amoff=null,ashift=null,best=1e9,keys=[];
  // This TV can't change playback speed, and a jump lands on the keyframe before the target.
  // So we jump only ONTO a keyframe, started SEEK seconds early (the time the TV needs for a
@@ -479,22 +499,34 @@ class CastServer:
         self.a_clients = []
         self.audio_offsets = collections.deque(maxlen=61)
         self.timescale = 0
+        self.tv_seen = {}          # ip -> time.monotonic() of the TV's last request
+        self.restarts = []         # times the video pipeline was restarted after an error
+        self.start_args = None
+        self.running = False
 
     # -- pipeline
     def _pipeline_desc(self, fd, node, width, height, fps, hw):
         if self.mode == "live":
-            # every frame is its own picture: the TV shows it the moment it arrives.
-            # (vapostproc can't take the portal's plain BGRx frames here, so scale on the CPU;
-            #  extra frames above `fps` are dropped by a pad probe before any work is done.)
-            # high quality: full colour detail (4:4:4) + sharp scaling, so text stays crisp
-            sharp = self.jpeg_quality >= 85
-            fmt, method = ("Y444", "lanczos") if sharp else ("I420", "bilinear")
-            return (f"pipewiresrc name=cap fd={fd} path={node} do-timestamp=true keepalive-time=500 resend-last=true "
-                    f"! queue name=lq leaky=downstream max-size-buffers=1 "
-                    f"! videoconvertscale n-threads=4 method={method} "
-                    f"! video/x-raw,format={fmt},width={width},height={height},pixel-aspect-ratio=1/1 "
-                    f"! queue leaky=downstream max-size-buffers=1 ! jpegenc quality={self.jpeg_quality} "
-                    f"! appsink name=jpg emit-signals=true sync=false max-buffers=1 drop=true ")
+            # Every frame is its own picture: the TV shows it the moment it arrives.
+            # Two encoders share the capture (vapostproc can't take the portal's plain BGRx
+            # frames, so scale on the CPU; frames above `fps` are dropped by a pad probe first):
+            #   fast  - 1280x720, 4:2:0: small pictures for when the screen is busy
+            #           (scrolling, video), so they reach the TV quickly: less delay, more fps
+            #   sharp - full size, 4:4:4, sharp scaling: crisp text when the screen is calm.
+            #           Its valve is closed while the screen is busy to save CPU.
+            fw, fh = min(width, 1280), min(height, 720)
+            return (f"pipewiresrc name=cap fd={fd} path={node} do-timestamp=true keepalive-time=200 resend-last=true "
+                    f"! queue name=lq leaky=downstream max-size-buffers=1 ! tee name=lt "
+                    f"lt. ! queue leaky=downstream max-size-buffers=1 "
+                    f"! videoconvertscale n-threads=4 method=bilinear "
+                    f"! video/x-raw,format=I420,width={fw},height={fh},pixel-aspect-ratio=1/1 "
+                    f"! jpegenc quality={LIVE_FAST_QUALITY} "
+                    f"! appsink name=jpg emit-signals=true sync=false max-buffers=1 drop=true "
+                    f"lt. ! valve name=sv drop=false ! queue leaky=downstream max-size-buffers=1 "
+                    f"! videoconvertscale n-threads=4 method=lanczos "
+                    f"! video/x-raw,format=Y444,width={width},height={height},pixel-aspect-ratio=1/1 "
+                    f"! jpegenc quality={self.jpeg_quality} "
+                    f"! appsink name=sharp emit-signals=true sync=false async=false max-buffers=1 drop=true ")
         src = (f"pipewiresrc name=cap fd={fd} path={node} do-timestamp=true keepalive-time=500 resend-last=true "
                f"! queue leaky=downstream max-size-buffers=2 ! tee name=t ")
         if hw:
@@ -517,7 +549,21 @@ class CastServer:
               "! appsink name=jpg emit-signals=true sync=false async=false max-buffers=1 drop=true ")
         return src + enc + mj
 
+    def heard_from(self, ip, within):
+        """True if the TV made any request in the last `within` seconds."""
+        t = self.tv_seen.get(ip)
+        return t is not None and time.monotonic() - t < within
+
     def start(self, fd, node, width=1920, height=1080, fps=30):
+        self.start_args = (fd, node, width, height, fps)
+        self.running = True
+        self._start_video(fd, node, width, height, fps)
+        if self.audio_device and self.mode != "live":
+            self._start_audio()
+        self._start_http()
+        threading.Thread(target=self._stats, daemon=True).start()
+
+    def _start_video(self, fd, node, width, height, fps):
         self.init_seg = None
         self.buf = bytearray()
         for hw in ((True, False) if self.hw and self.mode != "live" else (False,)):
@@ -542,6 +588,9 @@ class CastServer:
                 pipe.get_by_name("mp4").connect("new-sample", self._on_mp4)
                 self._stamp_capture(pipe)
             pipe.get_by_name("jpg").connect("new-sample", self._on_jpg)
+            if self.mode == "live":
+                self._live_reset()
+                pipe.get_by_name("sharp").connect("new-sample", self._on_sharp)
             self.last_capture = time.monotonic()
             src = pipe.get_by_name("cap")
             if src is not None:
@@ -559,18 +608,14 @@ class CastServer:
                 continue
             self.pipe, self.enc, self.hw = pipe, pipe.get_by_name("enc"), hw
             if self.mode == "live":
-                self.log(f"Live pictures {width}x{height} up to {fps} fps, JPEG quality {self.jpeg_quality} "
-                         "")
+                self.log(f"Live pictures: sharp {width}x{height} (quality {self.jpeg_quality}) when the screen is calm, "
+                         f"fast {min(width, 1280)}x{min(height, 720)} when it is busy, up to {fps} fps")
             else:
                 self.log(f"Encoding {width}x{height}@{fps} {self.bitrate} kbit/s "
                          f"({'Intel hardware' if hw else 'software'} H.264)")
             break
         if not self.pipe:
             raise RuntimeError("Could not start the video encoder")
-        if self.audio_device and self.mode != "live":
-            self._start_audio()
-        self._start_http()
-        threading.Thread(target=self._stats, daemon=True).start()
 
     def _stamp_capture(self, pipe, element="par", offsets=None):
         """Record when each encoded frame was captured, in laptop wall-clock time.
@@ -616,13 +661,45 @@ class CastServer:
         self._stamp_capture(pipe, "apar", self.audio_offsets)
         bus = pipe.get_bus()
         bus.add_signal_watch()
-        bus.connect("message", self._on_bus)
+        bus.connect("message", self._on_audio_bus)
         if pipe.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             pipe.set_state(Gst.State.NULL)
             self.log("sound for the TV failed to start")
             return
         self.apipe = pipe
         self.log("Sending sound to the TV (AAC 160 kbit/s)")
+
+    def _stop_audio(self):
+        if self.apipe:
+            pipe, self.apipe = self.apipe, None
+            pipe.get_bus().remove_signal_watch()
+            pipe.set_state(Gst.State.NULL)
+        with self.lock:
+            for c in self.a_clients:
+                c.alive = False
+            self.a_clients = []
+        self.a_init, self.a_moof, self.a_buf = None, None, bytearray()
+
+    def set_tv_sound(self, device, delay_ms=None):
+        """Turn the TV sound on (`device` to record) or off (None) during a cast.
+
+        The TV page decides at load time whether it plays sound, so its video connection
+        is closed: the page reconnects by itself within a few seconds, with or without sound."""
+        if self.mode == "live" or not self.running:
+            return False
+        if delay_ms is not None:
+            self.audio_delay_ms = delay_ms
+        if device == self.audio_device and (self.apipe is not None) == bool(device):
+            return True
+        self._stop_audio()
+        self.audio_device = device
+        if device:
+            self._start_audio()
+        with self.lock:
+            for c in self.clients:
+                c.alive = False
+        self.log("TV page reconnects to " + ("add" if device else "drop") + " the TV sound")
+        return True
 
     def audio_shift(self):
         """Seconds the TV sound plays after (+) or before (-) the matching picture.
@@ -688,7 +765,7 @@ class CastServer:
     def _stats(self):
         last, t = 0, time.time()
         cap_last = 0
-        while self.pipe:
+        while self.running:
             time.sleep(5)
             cap = getattr(self, "cap_frames", 0)
             self.log(f"screen capture: {(cap - cap_last) / 5:.0f} frames/s from laptop screen"
@@ -703,7 +780,9 @@ class CastServer:
                 with self.lock:
                     g, self.tv_gaps = self.tv_gaps, []
                 tv = f", TV takes ~{1000 * sum(g) / len(g):.0f} ms to show each" if g else ""
-                self.log(f"laptop: {(n - last) / (now - t):.1f} pictures/s sent to TV, ~{kb} KB each{tv}")
+                self.log(f"laptop: {(n - last) / (now - t):.1f} pictures/s sent to TV, ~{kb} KB each{tv}"
+                         f" (sharp {self.live_sharp_n}, fast {self.live_fast_n} so far;"
+                         f" screen {'busy' if self.live_busy else 'calm'})")
                 last, t = n, now
                 continue
             n, now = getattr(self, "nfrag", 0), time.time()
@@ -712,11 +791,43 @@ class CastServer:
             self.log(f"laptop: {(n - last) / (now - t):.1f} fps sent, skips={getattr(self, 'nskip', 0)}, queue={qs}")
             last, t = n, now
 
-    def _on_bus(self, bus, msg):
-        if msg.type == Gst.MessageType.ERROR:
+    def _on_audio_bus(self, bus, msg):
+        """A sound problem used to end the whole cast. Now only the TV sound stops."""
+        if msg.type == Gst.MessageType.ERROR and self.apipe:
             err, dbg = msg.parse_error()
-            self.log(f"video error: {err.message}")
+            self.log(f"sound error: {err.message} -- the picture keeps going, sound goes back to the laptop")
+            pipe, self.apipe = self.apipe, None
+            pipe.get_bus().remove_signal_watch()
+            pipe.set_state(Gst.State.NULL)
+            with self.lock:
+                for c in self.a_clients:
+                    c.alive = False
+            self.on_event("tv_audio_error", str(err.message))
+
+    def _on_bus(self, bus, msg):
+        if msg.type != Gst.MessageType.ERROR or self.pipe is None:
+            return
+        err, dbg = msg.parse_error()
+        self.log(f"video error: {err.message}")
+        # A short glitch (capture hiccup, encoder hiccup) used to end the cast.
+        # Rebuild the video pipeline instead; give up only if it keeps failing.
+        now = time.monotonic()
+        self.restarts = [t for t in self.restarts if now - t < 300]
+        if self.start_args is None or len(self.restarts) >= 3:
             self.on_event("error", err.message)
+            return
+        self.restarts.append(now)
+        self.log("restarting the video…")
+        old, self.pipe, self.enc = self.pipe, None, None
+        old.get_bus().remove_signal_watch()
+        old.set_state(Gst.State.NULL)
+        with self.lock:
+            for c in self.clients:      # the TV page reconnects and gets the new stream
+                c.alive = False
+        try:
+            self._start_video(*self.start_args)
+        except RuntimeError as e:
+            self.on_event("error", str(e))
 
     def force_keyframe(self):
         if self.enc:
@@ -775,12 +886,76 @@ class CastServer:
     def _on_jpg(self, sink):
         buf = sink.emit("pull-sample").get_buffer()
         ok, info = buf.map(Gst.MapFlags.READ)
-        if ok:
-            with self.jpeg_cond:
-                self.jpeg = bytes(info.data)
-                self.jpeg_n += 1
-                self.jpeg_cond.notify_all()
-            buf.unmap(info)
+        if not ok:
+            return Gst.FlowReturn.OK
+        data = bytes(info.data)
+        buf.unmap(info)
+        if self.mode == "live":
+            self._live_fast(data, buf.pts)
+            return Gst.FlowReturn.OK
+        with self.jpeg_cond:
+            self.jpeg = data
+            self.jpeg_n += 1
+            self.jpeg_cond.notify_all()
+        return Gst.FlowReturn.OK
+
+    # -- live mode: sharp pictures when the screen is calm, small fast ones when it is busy
+    def _live_reset(self):
+        self.live_fast_last = None      # last fast picture (to spot an unchanged screen)
+        self.live_sharp_last = None
+        self.live_changes = collections.deque(maxlen=LIVE_BUSY)
+        self.live_busy = False
+        self.live_pts = -1              # capture time of the picture the TV gets now
+        self.live_sharp_n = self.live_fast_n = 0
+
+    def _live_publish(self, data, pts, sharp):
+        with self.jpeg_cond:
+            # the two encoders finish at different times: never go back to an older picture
+            if pts is not None and pts != Gst.CLOCK_TIME_NONE:
+                if pts < self.live_pts:
+                    return
+                self.live_pts = pts
+            self.jpeg = data
+            self.jpeg_n += 1
+            if sharp:
+                self.live_sharp_n += 1
+            else:
+                self.live_fast_n += 1
+            self.jpeg_cond.notify_all()
+
+    def _live_set_busy(self, busy):
+        if busy == self.live_busy:
+            return
+        self.live_busy = busy
+        sv = self.pipe.get_by_name("sv") if self.pipe else None
+        if sv is not None:
+            sv.set_property("drop", busy)     # calm again: the next frame is encoded sharp
+        if not busy:
+            self.live_sharp_last = None       # make sure the calm screen gets a sharp picture
+
+    def _live_fast(self, data, pts):
+        now = time.monotonic()
+        changed = data != self.live_fast_last   # same pixels give the same JPEG
+        if changed:
+            self.live_fast_last = data
+            self.live_changes.append(now)
+        busy = (len(self.live_changes) == LIVE_BUSY
+                and now - self.live_changes[0] < LIVE_BUSY_WINDOW)
+        self._live_set_busy(busy)
+        if changed and busy:
+            self._live_publish(data, pts, sharp=False)
+
+    def _on_sharp(self, sink):
+        buf = sink.emit("pull-sample").get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        data = bytes(info.data)
+        buf.unmap(info)
+        if self.live_busy or data == self.live_sharp_last:
+            return Gst.FlowReturn.OK
+        self.live_sharp_last = data
+        self._live_publish(data, buf.pts, sharp=True)
         return Gst.FlowReturn.OK
 
     def _set_mjpeg(self, delta):
@@ -797,6 +972,9 @@ class CastServer:
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # If the TV stops reading (Wi-Fi drop, TV asleep), give up on that connection
+            # instead of waiting forever; the TV page reconnects by itself.
+            timeout = 15
 
             def log_message(self, *a):
                 pass
@@ -815,6 +993,7 @@ class CastServer:
                 ip = self.client_address[0]
                 path = self.path.split("?", 1)[0]
                 q = self.path.partition("?")[2]
+                server.tv_seen[ip] = time.monotonic()
                 try:
                     if path == "/live":
                         server._serve_live(self, ip)
@@ -836,7 +1015,7 @@ class CastServer:
                         what = q.split("&")[0]
                         if what == "screen":
                             server.tv_fullscreen = "fs=1" in q
-                        if what in ("stats", "screen"):
+                        if what in ("stats", "screen", "ping", "alive"):
                             server.log("TV " + q.rsplit("&t=", 1)[0])
                             self._head("text/plain", 2)
                             self.wfile.write(b"ok")
@@ -855,7 +1034,7 @@ class CastServer:
                         self._head("text/html; charset=utf-8", len(body))
                         self.wfile.write(body)
                         server.on_event("tv_page", ip)
-                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     pass
 
         for attempt in range(30):
@@ -923,7 +1102,7 @@ class CastServer:
             self.log(f"TV {ip} is receiving live pictures")
             self.on_event("tv_streaming", ip)
         with self.jpeg_cond:
-            self.jpeg_cond.wait_for(lambda: (self.jpeg and self.jpeg_n != last_n) or not self.pipe, timeout=3)
+            self.jpeg_cond.wait_for(lambda: (self.jpeg and self.jpeg_n != last_n) or not self.running, timeout=3)
             data, n = self.jpeg, self.jpeg_n
         if not data:
             h.send_error(503, "no picture yet")
@@ -949,7 +1128,7 @@ class CastServer:
         self.on_event("tv_streaming", ip)
         last = -1
         try:
-            while self.pipe:
+            while self.running:
                 with self.jpeg_cond:
                     self.jpeg_cond.wait_for(lambda: self.jpeg_n != last, timeout=5)
                     data, last = self.jpeg, self.jpeg_n
@@ -966,6 +1145,8 @@ class CastServer:
         return f"http://{local_ip_towards(tv_ip)}:{PORT}/"
 
     def stop(self):
+        self.running = False
+        self.start_args = None      # no more restarts
         with self.lock:
             for c in self.clients:
                 c.alive = False
@@ -975,14 +1156,7 @@ class CastServer:
             self.pipe.set_state(Gst.State.NULL)
             self.pipe = None
             self.enc = None
-        if self.apipe:
-            self.apipe.get_bus().remove_signal_watch()
-            self.apipe.set_state(Gst.State.NULL)
-            self.apipe = None
-        with self.lock:
-            for c in self.a_clients:
-                c.alive = False
-            self.a_clients = []
+        self._stop_audio()
         with self.jpeg_cond:
             self.jpeg_cond.notify_all()
         if self.httpd:
