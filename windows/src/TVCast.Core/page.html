@@ -1,0 +1,178 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Laptop screen</title>
+<style>html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden;cursor:none}
+video,img{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain}
+#m{position:absolute;left:0;right:0;bottom:6%;text-align:center;color:#ccc;
+font:28px sans-serif;transition:opacity 1s}</style></head><body>
+<video id="v" muted autoplay playsinline></video>
+<div id="m">Connecting to the laptop&hellip;</div>
+<script>
+var CODEC='__CODEC__',MODE='__MODE__',AUDIO=__AUDIO__;
+var v=document.getElementById('v'),m=document.getElementById('m');
+function note(t){m.innerHTML=t;m.style.opacity=1;}
+function hide(){m.style.opacity=0;}
+function beacon(w){try{var x=new XMLHttpRequest();x.open('GET','/hello?'+w+'&t='+Date.now());x.send();}catch(e){}}
+function full(){var d=document.documentElement;
+ var f=d.requestFullscreen||d.webkitRequestFullscreen||d.webkitRequestFullScreen;
+ if(f&&!(document.fullscreenElement||document.webkitFullscreenElement)){try{f.call(d);}catch(e){}}}
+document.addEventListener('keydown',full);document.addEventListener('click',full);
+function fsrep(){beacon('screen&fs='+((document.fullscreenElement||document.webkitFullscreenElement)?1:0)+'&ww='+window.innerWidth+'x'+window.innerHeight);}
+document.addEventListener('fullscreenchange',fsrep);document.addEventListener('webkitfullscreenchange',fsrep);window.addEventListener('resize',fsrep);
+var retrying=false;
+// Reload the page, but only once the laptop answers again: reloading while Wi-Fi is down
+// leaves the TV on the browser's error page and the cast never comes back.
+function retry(){if(retrying)return;retrying=true;note('Reconnecting&hellip;');
+ (function ping(){var x=new XMLHttpRequest();x.timeout=3000;
+  x.onload=function(){if(x.status==200)location.reload();else setTimeout(ping,1500);};
+  x.onerror=x.ontimeout=function(){setTimeout(ping,1500);};
+  try{x.open('GET','/hello?ping&t='+Date.now());x.send();}catch(e){setTimeout(ping,1500);}})();}
+function mjpeg(){
+ v.style.display='none';var i=document.createElement('img');document.body.appendChild(i);
+ i.onload=function(){hide();};i.onerror=retry;i.src='/mjpeg?'+Date.now();beacon('mjpeg');
+ setTimeout(hide,3000);
+}
+function live(){
+ // ask for the next picture only after the last one is on screen: nothing can queue up
+ v.style.display='none';
+ var a=[document.createElement('img'),document.createElement('img')],cur=0,started=false,id=Math.random().toString(36).slice(2),seq=0,shown=0,fails=0;
+ a[0].style.visibility=a[1].style.visibility='hidden';document.body.appendChild(a[0]);document.body.appendChild(a[1]);
+ var hang=null,lastOk=Date.now();
+ function next(){clearTimeout(hang);var n=a[1-cur];
+  hang=setTimeout(function(){fails++;next();},5000);   // no answer in 5 s: ask again
+  n.src='/frame?c='+id+'&i='+(seq++);}
+ setInterval(function(){if(Date.now()-lastOk>15000)retry();},3000);
+ a[0].onload=a[1].onload=function(){clearTimeout(hang);lastOk=Date.now();var n=a[1-cur];n.style.visibility='visible';a[cur].style.visibility='hidden';cur=1-cur;shown++;fails=0;
+  if(!started){started=true;hide();beacon('mjpeg');}next();};
+ a[0].onerror=a[1].onerror=function(){clearTimeout(hang);if(++fails>20){retry();return;}setTimeout(next,100);};
+ setInterval(function(){beacon('stats&shown_fps='+(shown/3).toFixed(1));shown=0;},3000);
+ next();
+}
+function mse(){
+ var ms=new MediaSource(),sb=null,q=[],reading=true,asb=null,aq=[],aoffSet=false;
+ v.src=URL.createObjectURL(ms);
+ function feed(){
+  if(!sb||sb.updating||!q.length)return;
+  var n=0,i;for(i=0;i<q.length;i++)n+=q[i].length;
+  var b=new Uint8Array(n),o=0;for(i=0;i<q.length;i++){b.set(q[i],o);o+=q[i].length;}
+  q=[];try{sb.appendBuffer(b);}catch(e){beacon('append-error');retry();}
+ }
+ // sound: its own stream; shifted onto the video's timeline by the difference of their
+ // capture clocks, so the browser then plays picture and sound in sync by itself
+ function afeed(){
+  if(!asb||asb.updating||!aq.length)return;
+  if(!aoffSet){if(amoff===null||moff===null||ashift===null)return;asb.timestampOffset=amoff-moff+ashift;aoffSet=true;}
+  var n=0,i;for(i=0;i<aq.length;i++)n+=aq[i].length;
+  var b=new Uint8Array(n),o=0;for(i=0;i<aq.length;i++){b.set(aq[i],o);o+=aq[i].length;}
+  aq=[];try{asb.appendBuffer(b);}catch(e){beacon('audio-append-error');}
+ }
+ ms.addEventListener('sourceopen',function(){
+  try{sb=ms.addSourceBuffer('video/mp4; codecs="'+CODEC+'"');}catch(e){beacon('no-mse');mjpeg();return;}
+  sb.addEventListener('updateend',feed);
+  if(AUDIO){try{asb=ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');}catch(e){asb=null;beacon('no-audio');}}
+  if(asb&&window.fetch&&window.ReadableStream){
+   asb.addEventListener('updateend',afeed);setInterval(afeed,100);
+   fetch('/audio?'+Date.now()).then(function(r){var rd=r.body.getReader();
+    function pump(){rd.read().then(function(c){if(c.done){beacon('audio-ended');return;}aq.push(c.value);afeed();pump();},
+     function(){beacon('audio-error');});}
+    pump();},function(){beacon('audio-error');});
+  }
+  var x=new XMLHttpRequest();
+  if(window.fetch&&window.ReadableStream){
+   fetch('/live?'+Date.now()).then(function(r){var rd=r.body.getReader();
+    function pump(){rd.read().then(function(c){if(c.done){retry();return;}lastData=Date.now();q.push(c.value);feed();pump();},retry);}
+    pump();},retry);
+  }else{beacon('no-fetch');mjpeg();}
+ });
+ // Hold the picture exactly DELAY seconds behind the laptop screen.
+ // The laptop tells us its clock and the wall-clock capture time of media time 0 (/clock),
+ // so  delay = laptop_now - (moff + video.currentTime).
+ var lastData=Date.now(),lastMove=Date.now(),lastT=-1;
+ setInterval(function(){
+  if(v.currentTime!==lastT){lastT=v.currentTime;lastMove=Date.now();}
+  if(Date.now()-lastData>8000){beacon('stalled&what=data');retry();}
+  else if(started&&!v.paused&&Date.now()-lastMove>10000){beacon('stalled&what=picture');retry();}
+ },2000);
+ var started=false,jumps=0,waits=0,DELAY=__DELAY__,coff=null,moff=null,amoff=null,ashift=null,best=1e9,keys=[];
+ // This TV can't change playback speed, and a jump lands on the keyframe before the target.
+ // So we jump only ONTO a keyframe, started SEEK seconds early (the time the TV needs for a
+ // jump, learned and remembered), then play normally: the delay stays put with no more jumps.
+ // with sound the TV moves in whole frames (~34 ms) and jumps take longer: own tolerance and memory
+ // A trim (short pause) always moves the picture a whole frame (~33 ms) on this TV, so trim only
+ // when that brings it closer to 2 s (more than half a frame too new). Otherwise a 10 ms trim
+ // overshoots past TOL and triggers a jump (a visible ~0.3 s freeze) every few seconds.
+ var SKEY=AUDIO?'tvcast-seek-sound':'tvcast-seek',TOL=AUDIO?0.04:0.03,TRIM=AUDIO?0.02:0.017;
+ var SEEK=AUDIO?0.55:0.3;try{SEEK=parseFloat(localStorage.getItem(SKEY))||SEEK;}catch(e){}
+ var planned=false,checkAt=0,justJumped=false,bad=0,tries=0,trimAt=0,trims=0;
+ function sync(cb){var t0=performance.now(),x=new XMLHttpRequest();x.open('GET','/clock?'+Date.now());
+  x.onload=function(){var t1=performance.now(),r;try{r=JSON.parse(x.responseText);}catch(e){return;}
+   if(r.media!=null)moff=r.media;if(r.amedia!=null)amoff=r.amedia;
+   if(r.ashift!=null){if(aoffSet&&Math.abs(r.ashift-ashift)>0.001){beacon('sound-delay-changed');location.reload();}ashift=r.ashift;}if(r.keys)keys=r.keys;
+   if(r.delay!=null&&Math.abs(r.delay-DELAY)>0.001)setDelay(r.delay);
+   var rtt=t1-t0;best+=1;   // keep the quickest round trip (most exact); slowly allow fresher ones
+   if(coff===null||rtt<=best){best=rtt;coff=r.now*1000-(t0+t1)/2;}
+   if(cb)cb();};
+  x.send();}
+ for(var k=0;k<10;k++)setTimeout(sync,k*120);setInterval(sync,2000);
+ // The picture delay changed (a negative sound delay holds the picture longer): hold the
+ // picture once for the extra time, or jump ahead onto a keyframe for a shorter delay.
+ var holdUntil=0;
+ function setDelay(d){var old=DELAY;DELAY=d;beacon('delay-changed&to='+d);
+  if(!started)return;bad=0;tries=0;
+  if(d>old){holdUntil=performance.now()+(d-old)*1000;checkAt=holdUntil+1500;v.pause();
+   setTimeout(function(){v.play();},(d-old)*1000);}
+  else plan();}
+ function lnow(){return (performance.now()+coff)/1000;}
+ function err(){return lnow()-moff-v.currentTime-DELAY;}   // >0: picture too old
+ function plan(){
+  if(planned)return;planned=true;
+  sync(function(){
+   var end=sb.buffered.end(sb.buffered.length-1),want=lnow()-DELAY-moff,K=null;
+   for(var i=0;i<keys.length;i++)if(keys[i]>=want+SEEK+0.1&&keys[i]<end){K=keys[i];break;}
+   if(K===null){planned=false;return;}
+   setTimeout(function(){v.currentTime=K;jumps++;tries++;justJumped=true;checkAt=performance.now()+1500;planned=false;},
+              Math.max(0,(K-SEEK-want)*1000-(lnow()-DELAY-moff-want)*1000));
+  });}
+ v.addEventListener('waiting',function(){waits++;});
+ setInterval(function(){if(!sb||!sb.buffered.length||coff===null||moff===null)return;var e=sb.buffered.end(sb.buffered.length-1);
+  var qq=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():null;
+  var dec=qq?qq.totalVideoFrames:(v.webkitDecodedFrameCount||-1),drop=qq?qq.droppedVideoFrames:(v.webkitDroppedFrameCount||-1);
+  beacon('stats&delay='+(started?(err()+DELAY).toFixed(3):'-')+'&newest='+(lnow()-moff-e).toFixed(3)
+   +'&seek='+SEEK.toFixed(3)+'&rtt='+best.toFixed(0)+'&jumps='+jumps+'&trims='+trims+'&waits='+waits+'&dec='+dec+'&drop='+drop
+   +(asb?'&sound='+(v.muted?'muted':'on')+'&abuf='+(asb.buffered.length?(asb.buffered.end(asb.buffered.length-1)-v.currentTime).toFixed(2):'-'):'')
+   +'&w='+v.videoWidth+'&ww='+window.innerWidth+'x'+window.innerHeight);},3000);
+
+ setInterval(function(){
+  if(!sb||!sb.buffered.length||coff===null||moff===null)return;
+  var end=sb.buffered.end(sb.buffered.length-1),start=sb.buffered.start(0);
+  var want=lnow()-DELAY-moff;
+  if(!started){if(want<start||want>end)return;
+   if(asb&&(!asb.buffered.length||want<asb.buffered.start(0)||want>asb.buffered.end(asb.buffered.length-1)))return;
+   v.currentTime=want;
+   if(asb){v.muted=false;var pr=v.play();if(pr&&pr.catch)pr.catch(function(){v.muted=true;v.play();beacon('audio-blocked');});}
+   else v.play();
+   started=true;hide();beacon('playing');
+   checkAt=performance.now()+1500;return;}
+  if(performance.now()<holdUntil)return;
+  if(v.paused)v.play();
+  if(v.seeking||planned||performance.now()<checkAt)return;
+  var e=err();
+  if(justJumped){justJumped=false;
+   // learn how long this TV takes to jump (only from clean jumps)
+   if(Math.abs(e)<0.6&&tries<=6){SEEK=Math.max(0,Math.min(1.5,SEEK+e));try{localStorage.setItem(SKEY,SEEK);}catch(x){}}
+   if(Math.abs(e)>TOL&&tries<6){plan();return;}
+   tries=0;}
+  // TV clock running a bit fast (picture getting too new): hold the current frame briefly
+  if(e<-TRIM&&e>-0.1&&performance.now()>trimAt){trimAt=performance.now()+1000;trims++;v.pause();
+   setTimeout(function(){v.play();},-e*1000);return;}
+  // off by more than TOL for 3 s (e.g. Wi-Fi stall): one exact jump to fix it
+  bad=Math.abs(e)>TOL?bad+1:0;
+  if(bad>=30){bad=0;tries=0;plan();}
+  if(!sb.updating&&v.currentTime-start>20){try{sb.remove(start,v.currentTime-10);}catch(x){}}
+  if(asb&&!asb.updating&&asb.buffered.length&&v.currentTime-asb.buffered.start(0)>20){
+   try{asb.remove(asb.buffered.start(0),v.currentTime-10);}catch(x){}}
+ },100);
+ v.addEventListener('error',function(){beacon('video-error');retry();});
+}
+if(MODE=='live')live();
+else if(window.MediaSource&&MediaSource.isTypeSupported('video/mp4; codecs="'+CODEC+'"'))mse();
+else{beacon('no-mse');mjpeg();}
+</script></body></html>

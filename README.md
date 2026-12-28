@@ -12,6 +12,8 @@ Shows this laptop's screen, and optionally its sound, on an **LG webOS TV** over
 - Puts your sound settings back when the cast stops, even if the app crashes.
 - Comes with an optional GNOME Shell extension that stops full-screen videos from freezing the cast.
 
+**On Windows:** download `TVCast.exe` from the [releases page](https://github.com/Htnameh50959/tv-cast/releases); see [windows/](windows/). The rest of this page is about the Linux version.
+
 ## Requirements
 
 - Linux with **GNOME** and **PipeWire**. The screen is captured through `xdg-desktop-portal-gnome`.

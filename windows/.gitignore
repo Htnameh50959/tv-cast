@@ -1,0 +1,5 @@
+bin/
+obj/
+dist/
+third_party/ffmpeg.exe.gz
+third_party/ffmpeg.tmp

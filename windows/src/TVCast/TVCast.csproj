@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../App.props" />
+  <PropertyGroup>
+    <AssemblyName>TVCast</AssemblyName><RootNamespace>TVCast</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon><Description>TV Cast</Description><Product>TV Cast</Product>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="app.ico" />
+    <EmbeddedResource Include="../../third_party/ffmpeg.exe.gz" LogicalName="ffmpeg.exe.gz" />
+    <ProjectReference Include="../WinCommon/WinCommon.csproj" />
+  </ItemGroup>
+</Project>
