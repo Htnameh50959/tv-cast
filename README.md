@@ -59,6 +59,19 @@ It installs for your user only:
 
 At the end, it checks that every GStreamer element it needs is present, and tells you what's missing.
 
+### As a .deb package (Ubuntu 24.04, Mint 22, Debian 13 and newer)
+
+**[⬇ Download tv-cast_1.0.0_all.deb](https://github.com/Htnameh50959/tv-cast/releases/download/linux-v1.0.0/tv-cast_1.0.0_all.deb)**, then `sudo apt install ./tv-cast_1.0.0_all.deb` in the folder it's in. Or build it yourself:
+
+```sh
+packaging/build-deb.sh          # makes dist/tv-cast_1.0.0_all.deb
+sudo apt install ./dist/tv-cast_1.0.0_all.deb
+```
+
+Then log out and back in, for the GNOME extension. Remove it with `sudo apt remove tv-cast`.
+
+Installed from this folder before? Run `./install.sh --uninstall` first: those copies in your home folder would be used instead of the package's.
+
 ## Usage
 
 Start **TV Cast** from the app menu, or run `tv-cast` in a terminal. The window takes no command-line options.

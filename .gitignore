@@ -10,3 +10,5 @@ android/app/build/
 android/local.properties
 *.iml
 .idea/
+# packaging/build-deb.sh output
+/dist/
