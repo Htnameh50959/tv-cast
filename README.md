@@ -51,6 +51,8 @@ It also knows the packages for Fedora (`dnf`) and Arch (`pacman`). On Fedora, th
 
 ## Install
 
+**One file:** [Install-TVCast.cmd](https://github.com/Htnameh50959/tv-cast/releases/download/linux-v1.1.0/Install-TVCast.cmd) finds the newest version for the computer it runs on, checks it and installs it. In Linux (Ubuntu, Mint, Debian, GleamOS) run `bash Install-TVCast.cmd` in its folder. There is no Windows version to download at the moment.
+
 ```bash
 cd tv-cast
 ./install.sh

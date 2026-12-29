@@ -1,0 +1,2 @@
+# Also a bash script: Windows line ends would break that half
+*.cmd text eol=lf
