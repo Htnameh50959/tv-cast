@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install TV Cast (show this laptop's screen on an LG webOS TV) for the current user.
+# Install TV Cast (show this laptop's screen on a TV) for the current user.
 #
 #   ./install.sh               install the needed system packages, then the app
 #   ./install.sh --no-deps     install only the app (packages already installed)
@@ -17,7 +17,8 @@ BIN="$HOME/.local/bin"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 EXT_UUID="cast-no-scanout@hemanth"
 EXT_DEST="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$EXT_UUID"
-FILES=(app.py netcast.py screencast.py audio.py lg_handshake.py browser_cast.py)
+FILES=(app.py netcast.py screencast.py audio.py lg_handshake.py browser_cast.py
+       tvs.py samsung.py chromecast.py hls.py updates.py)
 
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -65,6 +66,7 @@ uninstall() {
 
 # ------------------------------------------------------------------ packages
 install_deps() {
+    local NO_CAST="PyChromecast not installed: TV Cast works, but can't find Chromecasts."
     [ "$(id -u)" -eq 0 ] && SUDO="" || SUDO="sudo"
     if command -v apt-get >/dev/null 2>&1; then
         say "Installing packages (Debian/Ubuntu)"
@@ -80,6 +82,7 @@ install_deps() {
         $SUDO apt-get install -y intel-media-va-driver-non-free 2>/dev/null \
             || $SUDO apt-get install -y intel-media-va-driver 2>/dev/null \
             || warn "Intel video driver not installed: video is encoded on the CPU instead."
+        $SUDO apt-get install -y python3-pychromecast 2>/dev/null || warn "$NO_CAST"
     elif command -v dnf >/dev/null 2>&1; then
         say "Installing packages (Fedora)"
         $SUDO dnf install -y \
@@ -90,6 +93,7 @@ install_deps() {
         # x264enc (CPU encoder) and voaacenc (TV sound) come from RPM Fusion
         $SUDO dnf install -y gstreamer1-plugins-ugly gstreamer1-plugins-bad-freeworld intel-media-driver 2>/dev/null \
             || warn "RPM Fusion packages not installed: enable RPM Fusion for the CPU video encoder and TV sound."
+        $SUDO dnf install -y python3-chromecast 2>/dev/null || warn "$NO_CAST"
     elif command -v pacman >/dev/null 2>&1; then
         say "Installing packages (Arch)"
         $SUDO pacman -S --needed --noconfirm \
@@ -99,6 +103,7 @@ install_deps() {
             libpulse wireplumber xdg-desktop-portal xdg-desktop-portal-gnome
         $SUDO pacman -S --needed --noconfirm intel-media-driver 2>/dev/null \
             || warn "Intel video driver not installed: video is encoded on the CPU instead."
+        $SUDO pacman -S --needed --noconfirm python-pychromecast 2>/dev/null || warn "$NO_CAST"
     else
         warn "Unknown Linux distribution: install these yourself, then run ./install.sh --no-deps"
         warn "  Python 3 with PyGObject and websockets, GTK 4, libadwaita, GStreamer 1.22+"
@@ -180,12 +185,12 @@ EOF
 [Desktop Entry]
 Type=Application
 Name=$APP_NAME
-Comment=Show this laptop's screen on an LG TV over Wi-Fi
+Comment=Show this laptop's screen on a TV over Wi-Fi
 Exec=$BIN/tv-cast
 Icon=video-display
 Terminal=false
 Categories=AudioVideo;Video;Network;
-Keywords=tv;cast;screen;mirror;lg;webos;
+Keywords=tv;cast;screen;mirror;lg;webos;samsung;tizen;chromecast;
 StartupWMClass=$APP_ID
 EOF
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1 || true
@@ -250,7 +255,7 @@ main() {
     if [ "$EXT_LATER" -eq 1 ]; then
         echo "    Log out and back in, then run:  gnome-extensions enable $EXT_UUID"
     fi
-    echo "    The TV and the laptop must be on the same Wi-Fi. The first time, press OK on the TV remote."
+    echo "    The TV and the laptop must be on the same Wi-Fi. The first time, press OK (or Allow) on the TV remote."
 }
 
 main "$@"

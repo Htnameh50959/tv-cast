@@ -1,4 +1,4 @@
-"""Cast the screen to an LG webOS TV over the normal Wi-Fi network.
+"""Cast the screen to an LG webOS TV (or any web browser) over the normal Wi-Fi network.
 
   screen (GNOME portal / PipeWire)
     -> H.264 (Intel hardware encoder, x264 fallback) in fragmented MP4
@@ -32,7 +32,7 @@ from lg_handshake import REGISTRATION_PAYLOAD  # noqa: E402
 
 Gst.init(None)
 
-PORT = 8090
+HOST, PORT = "0.0.0.0", 8090
 LIVE_FAST_QUALITY = 75   # live mode, busy screen: small pictures that arrive fast
 LIVE_BUSY = 3            # live mode: this many changes within LIVE_BUSY_WINDOW s = "busy screen"
 LIVE_BUSY_WINDOW = 0.3   # (typing stays sharp; scrolling, video and dragging count as busy)
@@ -40,6 +40,10 @@ DELAY = 2.0     # seconds the TV picture is held behind the laptop screen (smoot
 KEY_FILE = os.path.expanduser("~/.config/tv-cast/lg-client-key")
 LAST_TV_FILE = os.path.expanduser("~/.config/tv-cast/last-tv.json")
 BROWSER_ID = "com.webos.app.browser"
+
+
+class TVError(RuntimeError):
+    """A problem with the TV, in words for the person using the app."""
 
 
 # ---------------------------------------------------------------- discovery
@@ -95,6 +99,8 @@ def remember_tv(tv):
 
 
 def local_ip_towards(ip):
+    """This laptop's address as `ip` sees it. Nothing is sent. No `ip`: the address on the home network."""
+    ip = ip or "192.0.2.1"
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect((ip, 9))
@@ -363,6 +369,26 @@ else if(window.MediaSource&&MediaSource.isTypeSupported('video/mp4; codecs="'+CO
 else{beacon('no-mse');mjpeg();}
 </script></body></html>"""
 
+# Browsers other than LG's may keep a page silent until someone touches it: ask for that
+# instead of giving up on the sound. (The LG page stays exactly as it is.)
+BLOCKED = "beacon('audio-blocked');"
+TAP = """
+function tapForSound(){beacon('audio-waiting');note('Press OK or click here for the sound');
+ function on(){v.muted=false;var p=v.play();if(p&&p.catch)p.catch(function(){});hide();beacon('audio-on');
+  document.removeEventListener('keydown',on);document.removeEventListener('click',on);}
+ document.addEventListener('keydown',on);document.addEventListener('click',on);}
+</script>"""
+
+
+def page(server):
+    """The page for the TV's browser."""
+    html = PAGE
+    if server.tap_for_sound:
+        html = html.replace(BLOCKED, "tapForSound();").replace("</script>", TAP)
+    return (html.replace("__CODEC__", server.codec or "avc1.640028").replace("__MODE__", server.mode)
+            .replace("__DELAY__", str(server.picture_delay))
+            .replace("__AUDIO__", "1" if server.apipe else "0"))
+
 
 # ---------------------------------------------------------------- MP4 helpers
 def _boxes(b, start, end):
@@ -503,6 +529,7 @@ class CastServer:
         self.restarts = []         # times the video pipeline was restarted after an error
         self.start_args = None
         self.running = False
+        self.tap_for_sound = False # the browser may want a click before it plays sound
 
     # -- pipeline
     def _pipeline_desc(self, fd, node, width, height, fps, hw):
@@ -550,8 +577,8 @@ class CastServer:
         return src + enc + mj
 
     def heard_from(self, ip, within):
-        """True if the TV made any request in the last `within` seconds."""
-        t = self.tv_seen.get(ip)
+        """True if the TV made any request in the last `within` seconds (`ip` None: any device)."""
+        t = self.tv_seen.get(ip) if ip else max(self.tv_seen.values(), default=None)
         return t is not None and time.monotonic() - t < within
 
     def start(self, fd, node, width=1920, height=1080, fps=30):
@@ -995,6 +1022,8 @@ class CastServer:
                 q = self.path.partition("?")[2]
                 server.tv_seen[ip] = time.monotonic()
                 try:
+                    if server.serve_other(self, path):
+                        return
                     if path == "/live":
                         server._serve_live(self, ip)
                     elif path == "/audio":
@@ -1028,18 +1057,26 @@ class CastServer:
                         t0 = time.time()
                         while server.codec is None and time.time() - t0 < 10:
                             time.sleep(0.1)
-                        body = (PAGE.replace("__CODEC__", server.codec or "avc1.640028").replace("__MODE__", server.mode)
-                                .replace("__DELAY__", str(server.picture_delay))
-                                .replace("__AUDIO__", "1" if server.apipe else "0")).encode()
+                        body = page(server).encode()
                         self._head("text/html; charset=utf-8", len(body))
                         self.wfile.write(body)
                         server.on_event("tv_page", ip)
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     pass
 
+            def do_HEAD(self):
+                """Only for streams that serve_other() handles."""
+                try:
+                    if not server.serve_other(self, self.path.split("?", 1)[0]):
+                        self.send_error(501)
+                except OSError:
+                    pass
+
+            do_OPTIONS = do_HEAD
+
         for attempt in range(30):
             try:
-                self.httpd = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+                self.httpd = ThreadingHTTPServer((HOST, PORT), H)
                 break
             except OSError:
                 if attempt == 29:
@@ -1047,6 +1084,14 @@ class CastServer:
                 time.sleep(0.2)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def wait_ready(self):
+        """The TV may be told the address now. (The pages here wait for the video by themselves.)"""
+        return True
+
+    def serve_other(self, h, path):
+        """Answer a request in another way than the pages here (hls.py). True: done."""
+        return False
 
     def _serve_live(self, h, ip):
         h.close_connection = True

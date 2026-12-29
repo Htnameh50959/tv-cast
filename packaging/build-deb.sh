@@ -3,9 +3,10 @@
 #   packaging/build-deb.sh [OUTPUT_FOLDER]      default: dist/
 set -euo pipefail
 umask 022
-VERSION=1.0.0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="$(dirname "$HERE")"
+VERSION="$(sed -n 's/^VERSION = "\([0-9.]*\)".*/\1/p' "$SRC/updates.py")"
+[ -n "$VERSION" ] || { echo "No VERSION in updates.py" >&2; exit 1; }
 OUT="${1:-$SRC/dist}"; mkdir -p "$OUT"
 ROOT="$(mktemp -d)"; trap 'rm -rf "$ROOT"' EXIT
 chmod 755 "$ROOT"
@@ -14,10 +15,11 @@ APP_ID=local.hemanth.TVCast
 LIB="$ROOT/usr/share/tv-cast"
 EXT="$ROOT/usr/share/gnome-shell/extensions/$UUID"
 
-for f in app netcast screencast audio lg_handshake browser_cast; do
+for f in app netcast screencast audio lg_handshake browser_cast tvs samsung chromecast hls updates; do
     install -D -m 644 "$SRC/$f.py" "$LIB/$f.py"
 done
-install -m 755 "$HERE/extension-on.py" "$LIB/"
+install -m 755 "$HERE/extension-on.py" "$HERE/install-update.sh" "$LIB/"
+echo "$VERSION" >"$LIB/VERSION"          # tells updates.py that this is the package
 install -D -m 644 -t "$EXT" "$SRC/gnome-extension/$UUID"/{extension.js,metadata.json}
 install -D -m 644 "$SRC/README.md" "$ROOT/usr/share/doc/tv-cast/README.md"
 
@@ -35,12 +37,12 @@ cat >"$ROOT/usr/share/applications/$APP_ID.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=TV Cast
-Comment=Show this laptop's screen on an LG TV over Wi-Fi
+Comment=Show this laptop's screen on a TV over Wi-Fi
 Exec=/usr/bin/tv-cast
 Icon=video-display
 Terminal=false
 Categories=AudioVideo;Video;Network;
-Keywords=tv;cast;screen;mirror;lg;webos;
+Keywords=tv;cast;screen;mirror;lg;webos;samsung;tizen;chromecast;
 StartupWMClass=$APP_ID
 EOF
 cat >"$ROOT/etc/xdg/autostart/tv-cast-extension.desktop" <<EOF
@@ -64,11 +66,12 @@ Section: video
 Priority: optional
 Homepage: https://github.com/Htnameh50959/tv-cast
 Depends: python3, python3-gi, python3-websockets, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-pipewire, pulseaudio-utils, wireplumber, xdg-desktop-portal
-Recommends: gstreamer1.0-pulseaudio, intel-media-va-driver-non-free | intel-media-va-driver
+Recommends: gstreamer1.0-pulseaudio, python3-pychromecast, pkexec, intel-media-va-driver-non-free | intel-media-va-driver
 Suggests: gnome-shell, xdg-desktop-portal-gnome
-Description: show this computer's screen on an LG webOS TV
- Finds LG webOS TVs on the home network and shows the screen, and optionally
- its sound, in the TV's own browser. Nothing is installed on the TV.
+Description: show this computer's screen on a TV over Wi-Fi
+ Finds LG webOS TVs, Samsung Tizen TVs and Chromecasts on the home network and
+ shows the screen, and optionally its sound, on them. Any other device with a
+ web browser can show it too. Nothing is installed on the TV.
  .
  Needs a GNOME session: the screen is captured through GNOME's portal.
 EOF

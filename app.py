@@ -1,6 +1,7 @@
-"""TV Cast: show this laptop's screen on an LG webOS TV over the home Wi-Fi."""
+"""TV Cast: show this laptop's screen on a TV over the home Wi-Fi."""
 import json
 import os
+import subprocess
 import threading
 import time
 
@@ -8,10 +9,15 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
 import audio  # noqa: E402
+import chromecast  # noqa: E402
+import hls  # noqa: E402
 import netcast  # noqa: E402
+import samsung  # noqa: E402
+import tvs  # noqa: E402
+import updates  # noqa: E402
 from screencast import ScreenCast  # noqa: E402
 
 APP_ID = "local.hemanth.TVCast"
@@ -39,7 +45,19 @@ CSS = b"""
 
 OUTPUTS = [("Laptop speakers", "laptop"), ("TV speakers", "tv"), ("Bluetooth", "bluetooth")]
 MATCH_MS = round(netcast.DELAY * 1000)          # sound delay that matches the TV picture
+CAST_MS = round(hls.DELAY * 1000)                # the same for a Chromecast (about)
 SETTINGS_FILE = os.path.expanduser("~/.config/tv-cast/settings.json")
+
+
+# What the second step says, and how long to wait for the picture (None: as long as it takes)
+OPENING = {
+    "lg": ("The first time, press OK on the TV remote to allow TV Cast",
+           "Opening the TV's browser… Look at the TV: press OK if it asks.", 25),
+    "samsung": ("The first time, choose Allow on the TV",
+                "Opening the TV's browser… Look at the TV: choose Allow if it asks.", 20),
+    "cast": ("The Chromecast starts its player", "Starting the Chromecast's player…", 45),
+    "browser": ("You open an address in its web browser", "", None),
+}
 
 
 def load_settings():
@@ -85,7 +103,7 @@ class Step:
             self.spinner.stop()
             self.stack.set_visible_child_name("icon")
             name, css = {PENDING: ("media-record-symbolic", "dim-label"),
-                         DONE: ("emblem-ok-symbolic", "success"),
+                         DONE: ("object-select-symbolic", "success"),
                          FAILED: ("dialog-error-symbolic", "error")}[state]
             self.icon.set_from_icon_name(name)
             self.icon.add_css_class(css)
@@ -105,6 +123,8 @@ class Window(Adw.ApplicationWindow):
         self.server = None
         self.remote = None
         self.left_timer = None
+        self.picture_timer = None
+        self.updating = False
         self.route = None            # audio.SoundRoute while the sound is moved
 
         self.build_ui()
@@ -115,6 +135,8 @@ class Window(Adw.ApplicationWindow):
         self.screen = ScreenCast(self.log)
         self.scan()
         GLib.timeout_add_seconds(15, self._auto_scan)
+        if self.auto_update.get_active() and updates.due():
+            self.look_for_update()
         self.connect("close-request", self.on_close)
 
     # ------------------------------------------------------------ UI
@@ -164,7 +186,7 @@ class Window(Adw.ApplicationWindow):
         # -- progress while starting
         self.steps = [
             Step("Screen sharing", "GNOME asks once which screen to share"),
-            Step("Open on the TV", "The first time, press OK on the TV remote to allow TV Cast"),
+            Step("Open on the TV", OPENING["lg"][0]),
             Step("Picture on TV", "Your screen appears on the TV"),
         ]
         self.progress = Adw.PreferencesGroup(title="Steps", visible=False)
@@ -222,6 +244,19 @@ class Window(Adw.ApplicationWindow):
         box.append(sound)
         self._update_sound_note()
 
+        # -- new versions
+        about = Adw.PreferencesGroup(title="Updates")
+        self.auto_update = Adw.SwitchRow(title="Look for new versions", active=st.get("check_updates", True),
+                                         subtitle="Asks GitHub once a day, when TV Cast opens")
+        self.auto_update.connect("notify::active", lambda row, _p: save_settings(check_updates=row.get_active()))
+        about.add(self.auto_update)
+        row = Adw.ActionRow(title=f"TV Cast {updates.current()}")
+        self.update_btn = Gtk.Button(label="Check now", valign=Gtk.Align.CENTER)
+        self.update_btn.connect("clicked", lambda *_: self.look_for_update(asked=True))
+        row.add_suffix(self.update_btn)
+        about.add(row)
+        box.append(about)
+
         # -- technical details (log)
         self.textview = Gtk.TextView(editable=False, monospace=True, cursor_visible=False,
                                      wrap_mode=Gtk.WrapMode.CHAR, top_margin=8, bottom_margin=8,
@@ -235,7 +270,8 @@ class Window(Adw.ApplicationWindow):
         clamp.set_child(box)
         scroll.set_child(clamp)
         toolbar.set_content(scroll)
-        self.set_content(toolbar)
+        self.toasts = Adw.ToastOverlay(child=toolbar)
+        self.set_content(self.toasts)
         self.set_status("idle")
 
     def _mode(self):
@@ -257,12 +293,20 @@ class Window(Adw.ApplicationWindow):
             note = "With Live, sound plays on the laptop or Bluetooth (the TV can't keep up)."
         else:
             note = f"Sound is held {netcast.DELAY:g} s back so it matches the TV picture."
+        # A Chromecast has one way of playing, whatever is chosen here
+        if any(tvs.kind(tv) == "cast" for tv in self.tvs):
+            if audio.available():
+                note += "\nOn a Chromecast, sound always plays on the TV."
+            self.opts_group.set_description(
+                f"A Chromecast always shows smooth video, about {hls.DELAY:g} s behind.")
+        else:
+            self.opts_group.set_description(None)
         self.sound_group.set_description(note)
 
     def set_status(self, kind, title=None):
         """Update the status card: idle | busy | casting | failed."""
         icons = {"idle": "video-display-symbolic", "busy": "network-wireless-symbolic",
-                 "casting": "emblem-ok-symbolic", "failed": "dialog-warning-symbolic"}
+                 "casting": "object-select-symbolic", "failed": "dialog-warning-symbolic"}
         titles = {"idle": "Ready to cast", "busy": "Connecting…",
                   "casting": "Casting", "failed": "Casting stopped"}
         for c in ("busy", "casting", "failed"):
@@ -306,7 +350,7 @@ class Window(Adw.ApplicationWindow):
 
         def work():
             try:
-                found = netcast.find_tvs()
+                found = tvs.find(self.log)
             except Exception as e:
                 self.log(f"search failed: {e}")
                 found = []
@@ -315,10 +359,7 @@ class Window(Adw.ApplicationWindow):
 
     def _scan_done(self, found):
         self.scanning = False
-        last = netcast.last_tv()
-        if last and not any(t["ip"] == last["ip"] for t in found):
-            found.append(dict(last, missing=True))
-        self.tvs = found
+        self.tvs = tvs.with_last(found, netcast.last_tv())
         self.refresh_tvs()
         return False
 
@@ -326,17 +367,24 @@ class Window(Adw.ApplicationWindow):
         for r in self.tv_rows:
             self.tv_group.remove(r)
         self.tv_rows = []
+        self._update_sound_note()
         self.searching_row.set_visible(not self.tvs)
         if not self.tvs:
             self.search_spin.set_spinning(self.scanning)
             if not self.scanning:
                 self.searching_row.set_title("No TV found yet")
-        for tv in self.tvs:
-            sub = tv["ip"] + ("  ·  not answering right now" if tv.get("missing") else "")
+        for tv in [*self.tvs, tvs.BROWSER]:
+            kind = tvs.kind(tv)
+            if kind == "browser":
+                sub = "Any TV or tablet on this Wi-Fi: open an address in its web browser"
+            else:
+                sub = ({"samsung": "Samsung  ·  ", "cast": "Chromecast  ·  "}.get(kind, "") + tv["ip"]
+                       + ("  ·  not answering right now" if tv.get("missing") else ""))
             row = Adw.ActionRow(title=tv["name"], subtitle=sub, use_markup=False, activatable=True)
-            row.add_prefix(Gtk.Image(icon_name="video-display-symbolic"))
-            btn = Gtk.Button(label="Cast", valign=Gtk.Align.CENTER)
-            btn.add_css_class("suggested-action")
+            row.add_prefix(Gtk.Image(icon_name="web-browser-symbolic" if kind == "browser" else "video-display-symbolic"))
+            btn = Gtk.Button(label="Start" if kind == "browser" else "Cast", valign=Gtk.Align.CENTER)
+            if kind != "browser":
+                btn.add_css_class("suggested-action")
             btn.connect("clicked", lambda _b, t=tv: self.start_cast(t))
             btn.set_sensitive(self.phase == "idle")
             row.add_suffix(btn)
@@ -346,21 +394,24 @@ class Window(Adw.ApplicationWindow):
 
     # ------------------------------------------------------------ casting flow
     def start_cast(self, tv):
-        if self.phase != "idle":
+        if self.phase != "idle" or self.updating:
             return
         self.phase = "starting"
-        self.tv = tv
+        self.tv = dict(tv)
+        self.kind = tvs.kind(tv)
         self.fs_tried = False
+        self.page_open = False
+        self.steps[1].default = OPENING[self.kind][0]
         for s in self.steps:
             s.set(PENDING)
         self.progress.set_visible(True)
-        self.set_status("busy", f"Connecting to {tv['name']}…")
+        self.set_status("busy", "Getting ready…" if self.kind == "browser" else f"Connecting to {tv['name']}…")
         self.tv_group.set_sensitive(False)
         self.opts_group.set_sensitive(False)
         self.output.set_sensitive(False)
         self.bluetooth_output.set_sensitive(False)
         self.refresh_btn.set_sensitive(False)
-        self.log(f"--- Casting to {tv['name']} ({tv['ip']})")
+        self.log(f"--- Casting to {tv['name']} ({tv['ip'] or 'by hand'})")
         self.steps[0].set(ACTIVE, "If GNOME asks, choose your screen and click Share.")
         self.say("Allow screen sharing…")
         self.screen.start(self.on_screen_ready, lambda m: self.fail(0, m))
@@ -368,9 +419,13 @@ class Window(Adw.ApplicationWindow):
     def on_screen_ready(self, fd, node):
         if self.phase != "starting":
             return
-        _title, _sub, _icon, w, h, fps, rate, mode = self._mode()
-        self.server = netcast.CastServer(self.log, lambda ev, d: GLib.idle_add(self.on_event, ev, d))
+        cast = self.kind == "cast"           # a Chromecast plays smooth video, not the live pictures
+        _title, _sub, _icon, w, h, fps, rate, mode = MODES[0] if cast else self._mode()
+        mode = "hls" if cast else mode
+        server = hls.HlsServer if cast else netcast.CastServer
+        self.server = server(self.log, lambda ev, d: GLib.idle_add(self.on_event, ev, d))
         self.server.mode = mode
+        self.server.tap_for_sound = self.kind in ("samsung", "browser")
         if mode == "live":
             self.server.jpeg_quality = rate
         else:
@@ -381,11 +436,30 @@ class Window(Adw.ApplicationWindow):
         except (RuntimeError, OSError) as e:
             return self.fail(0, f"Could not start the video: {e}")
         self.steps[0].set(DONE, f"Allowed · {w}×{h} at {fps} fps")
-        self.steps[1].set(ACTIVE, "Opening the TV's browser… Look at the TV: press OK if it asks.")
+        try:
+            url = self.server.url_for(self.tv["ip"])
+        except OSError:
+            return self.fail(1, "This laptop isn't connected to a network.")
+        if self.kind == "browser":
+            self._open_by_hand(url)
+            return
+        self.steps[1].set(ACTIVE, OPENING[self.kind][1])
         self.say("Opening on the TV…")
-        url = self.server.url_for(self.tv["ip"])
-        self.remote = netcast.LGRemote(self.tv["ip"], self.log, lambda: GLib.idle_add(self._prompted))
-        threading.Thread(target=self._open_on_tv, args=(url,), daemon=True).start()
+        prompted = lambda: GLib.idle_add(self._prompted)  # noqa: E731
+        if cast:
+            self.remote = chromecast.ChromecastRemote(self.tv, self.log,
+                                                      lambda ev, d: GLib.idle_add(self.on_event, ev, d))
+        elif self.kind == "samsung":
+            self.remote = samsung.SamsungRemote(self.tv, self.log, prompted)
+        else:
+            self.remote = netcast.LGRemote(self.tv["ip"], self.log, prompted)
+        threading.Thread(target=self._open_on_tv, args=(url, self.remote, self.server), daemon=True).start()
+
+    def _open_by_hand(self, url, why=""):
+        """Nothing to control: the person opens the address on the TV or tablet."""
+        self.steps[1].set(ACTIVE, f"{why}Open {url} in its web browser.")
+        self.set_status("busy", "Waiting for the TV" if self.kind == "samsung" else "Waiting for the device")
+        self.say(f"{why}On the TV, tablet or computer, open the web browser and go to\n{url}")
 
     def _output_kind(self):
         selected = self.output.get_selected()
@@ -470,6 +544,8 @@ class Window(Adw.ApplicationWindow):
         # show the picture immediately and therefore cannot use the delayed sound.
         ms = 0 if mode == "live" else MATCH_MS
         out = self._output() if audio.available() else "laptop"
+        if mode == "hls" and audio.available():
+            out = "tv"                   # how late a Chromecast is can't be known well enough for other speakers
         self.sound_choice = out
         if not audio.available():
             ms = 0
@@ -508,56 +584,91 @@ class Window(Adw.ApplicationWindow):
         self.route = None
         try:
             self.route = audio.SoundRoute(self.log)
-            self.route.start(MATCH_MS, None)
+            self.route.start(CAST_MS if self.kind == "cast" else MATCH_MS, None)
         except (OSError, audio.subprocess.SubprocessError) as e:
             self.route = None
             self.log(f"Sound: {e}")
 
     def _prompted(self):
         if self.phase == "starting":
-            self.steps[1].set(ACTIVE, "The TV is asking: press OK on the TV remote.")
-            self.say("Press OK on the TV remote.")
+            answer = "choose Allow on the TV" if self.kind == "samsung" else "press OK on the TV remote"
+            self.steps[1].set(ACTIVE, f"The TV is asking: {answer}.")
+            self.say(f"{answer[0].upper()}{answer[1:]}.")
         return False
 
-    def _open_on_tv(self, url):
+    def _open_on_tv(self, url, remote, server):
         try:
-            self.remote.open_url(url)
-            netcast.remember_tv({"ip": self.tv["ip"], "name": self.tv["name"]})
-            GLib.idle_add(self._opened, url)
+            if not server.wait_ready():
+                raise netcast.TVError("The video didn't start.")
+            remote.open_url(url)
+            netcast.remember_tv({k: v for k, v in self.tv.items() if k != "missing"})
+            GLib.idle_add(self._opened, url, server)
         except Exception as e:
             msg = str(e)
-            if "denied" in msg.lower():
+            if isinstance(e, netcast.TVError):
+                pass                                 # already in plain words
+            elif "denied" in msg.lower():
                 msg = "The TV said no. Click Cast again and press OK on the TV remote when it asks."
             elif "connect" in msg.lower() or "timed out" in msg.lower() or "refused" in msg.lower():
                 msg = "Couldn't reach the TV. Is it switched on and on the same Wi-Fi?"
-            GLib.idle_add(self._open_failed, msg, url)
+            GLib.idle_add(self._open_failed, msg, url, server)
 
-    def _opened(self, url):
-        if self.phase != "starting":
+    def _opened(self, url, server):
+        if self.phase != "starting" or server is not self.server:
             return False
-        self.steps[1].set(DONE, "The TV's browser is open")
-        self.steps[2].set(ACTIVE, "Waiting for the picture…")
-        self.say("Starting the picture…")
-        GLib.timeout_add_seconds(25, self._picture_timeout)
+        if self.kind != "samsung" or self.page_open:
+            self._tv_opened()
+        else:                    # a Samsung TV doesn't say whether it did it: its browser will ask for the page
+            self.steps[1].set(ACTIVE, "Waiting for the TV's browser…")
+        if not self.page_open:                        # or its own wait has begun already
+            self._wait_for_picture(OPENING[self.kind][2], url)
         return False
 
-    def _open_failed(self, msg, url):
-        if self.phase != "starting":
+    def _wait_for_picture(self, seconds, url):
+        if self.picture_timer:
+            GLib.source_remove(self.picture_timer)
+        self.picture_timer = GLib.timeout_add_seconds(seconds, self._picture_timeout, url)
+
+    def _tv_opened(self):
+        self.steps[1].set(DONE, "The Chromecast's player is open" if self.kind == "cast" else
+                          "The address is open" if self.kind == "browser" else "The TV's browser is open")
+        self.steps[2].set(ACTIVE, "Waiting for the picture…")
+        self.say("Starting the picture…")
+
+    def _open_failed(self, msg, url, server):
+        if self.phase != "starting" or server is not self.server:
+            return False
+        if self.kind == "cast":              # there's no other way to open it there
+            return self.fail(1, msg)
+        if self.kind == "samsung":
+            self._open_by_hand(url, msg + "\nOr do it yourself. ")
             return False
         self.steps[1].set(FAILED, msg)
         self.steps[2].set(ACTIVE, f"You can also open {url} in the TV's web browser yourself.")
         self.say(msg)
         return False
 
-    def _picture_timeout(self):
-        if self.phase == "starting" and self.steps[2].state == ACTIVE:
-            self.fail(2, "The TV opened the page but never showed the picture.")
+    def _picture_timeout(self, url):
+        self.picture_timer = None
+        if self.phase == "starting" and self.kind == "samsung" and not self.page_open:
+            self._open_by_hand(url, "This TV didn't open its browser by itself. ")
+        elif self.phase == "starting" and self.steps[2].state == ACTIVE:
+            self.fail(2, "The Chromecast never showed the picture." if self.kind == "cast" else
+                      "The TV opened the page but never showed the picture.")
         return False
 
     def on_event(self, ev, detail):
         if self.phase not in ("starting", "casting"):
             return False
-        if ev in ("tv_playing", "tv_mjpeg"):
+        if ev == "tv_page" and self.kind in ("samsung", "browser"):
+            if self.phase == "starting" and self.kind == "samsung" and not self.page_open:
+                self._wait_for_picture(25, None)     # the time starts when the page is there
+            self.page_open = True
+            if self.kind == "browser":
+                self.tv["ip"] = detail           # now we know who is watching
+            if self.phase == "starting" and self.steps[1].state != DONE:
+                self._tv_opened()
+        elif ev in ("tv_playing", "tv_mjpeg"):
             if self.left_timer:
                 GLib.source_remove(self.left_timer)
                 self.left_timer = None
@@ -565,16 +676,20 @@ class Window(Adw.ApplicationWindow):
             for s in self.steps[:2]:
                 if s.state != DONE:
                     s.set(DONE)
-            how = ("smooth video" if ev == "tv_playing" else
+            how = (f"smooth video, about {hls.DELAY:g} s behind" if self.kind == "cast" else
+                   "smooth video" if ev == "tv_playing" else
                    "live, no delay" if self.server and self.server.mode == "live" else
                    "picture mode (TV can't play live video)")
             self.steps[2].set(DONE, f"On the TV · {how}")
             self.set_status("casting", f"Casting to {self.tv['name']}")
+            if self.kind == "cast":
+                self.say(f"Your screen is on the TV, about {hls.DELAY:g} s behind"
+                         + (". The sound plays on the TV." if self.sound_out == "tv" else "."))
+                return False
             self.output.set_sensitive(True)          # sound can be moved while casting
             self.bluetooth_output.set_sensitive(bool(self.bluetooth_devices))
-            self.say("Your screen is on the TV. If the browser bar is still showing, "
-                     "press OK on the TV remote once.")
-            if not getattr(self, "fs_tried", False):
+            self._say_casting()
+            if self.kind != "browser" and not getattr(self, "fs_tried", False):
                 self.fs_tried = True
                 threading.Thread(target=self._make_fullscreen, daemon=True).start()
         elif ev == "tv_streaming" and self.left_timer:
@@ -585,9 +700,25 @@ class Window(Adw.ApplicationWindow):
                 self.left_timer = GLib.timeout_add_seconds(8, self._tv_gone)
         elif ev in ("tv_no_audio", "tv_audio_blocked", "tv_audio_error", "tv_audio_append_error"):
             self._sound_back_to_laptop("the TV can't play the sound")
+        elif ev == "tv_audio_waiting":
+            self.say("The sound is waiting: click the picture once on the other device." if self.kind == "browser"
+                     else "The sound is waiting: press OK on the TV remote once.")
+        elif ev == "tv_audio_on":
+            self._say_casting()
+        elif ev == "cast_ended":
+            self.stop_cast(f"{self.tv['name']} stopped showing the screen.")
+        elif ev == "cast_failed":
+            self.fail(2, f"{self.tv['name']} couldn't play the picture. A firewall on this laptop can block it: "
+                         "see the README about port 8090.")
         elif ev == "error":
             self.fail(2, f"Video problem: {detail}")
         return False
+
+    def _say_casting(self):
+        self.say("Your screen is on the other device. Click its picture once for full screen."
+                 if self.kind == "browser" else
+                 "Your screen is on the TV. If the browser bar is still showing, "
+                 "press OK on the TV remote once.")
 
     def _make_fullscreen(self):
         """Click on the TV page so the browser bar disappears (full screen)."""
@@ -632,6 +763,9 @@ class Window(Adw.ApplicationWindow):
         if self.left_timer:
             GLib.source_remove(self.left_timer)
             self.left_timer = None
+        if self.picture_timer:                       # or it would end the next cast
+            GLib.source_remove(self.picture_timer)
+            self.picture_timer = None
         if self.server:
             self.server.stop()
             self.server = None
@@ -639,8 +773,11 @@ class Window(Adw.ApplicationWindow):
         if self.route:
             self.route.stop()
             self.route = None
-        if self.remote and close_tv and not failed:
-            threading.Thread(target=self.remote.close_browser, daemon=True).start()
+        if self.remote and close_tv and (self.kind == "cast" or not failed):
+            closing = threading.Thread(target=self.remote.close_browser, daemon=True)
+            closing.start()
+            if self.kind != "lg":
+                self.get_application().closing = closing
         self.remote = None
         for s in self.steps:
             if s.state == ACTIVE:
@@ -656,7 +793,103 @@ class Window(Adw.ApplicationWindow):
         self.phase = "idle"
         self.refresh_tvs()
 
+    # ------------------------------------------------------------ updates
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
+
+    def look_for_update(self, asked=False):
+        """`asked`: by the button, so it also says when there is nothing."""
+        self.update_btn.set_sensitive(False)
+
+        def work():
+            try:
+                found, problem = updates.check(), ""
+            except (OSError, ValueError) as e:
+                found, problem = None, f"Couldn't ask GitHub for a new version: {e}"
+            GLib.idle_add(done, found, problem)
+
+        def done(found, problem):
+            self.update_btn.set_sensitive(True)
+            if problem:
+                self.log(problem)
+            if found and asked:
+                self.show_update(found)
+            elif found:
+                toast = Adw.Toast(title=f"TV Cast {found['version']} is available", button_label="See", timeout=0)
+                toast.connect("button-clicked", lambda _t: self.show_update(found))
+                self.toasts.add_toast(toast)
+            elif asked:
+                self.toast(problem or f"TV Cast {updates.current()} is the newest version")
+            return False
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_update(self, update):
+        here = updates.packaged()
+        body = f"You have {updates.current()}. " + (
+            "The update asks for your password, then TV Cast opens again." if here else
+            "TV Cast runs from its own folder here: update it with git pull (and ./install.sh if you used that), "
+            "or install the package.")
+        if here and self.phase != "idle":
+            body += " The TV goes back to normal first."
+        dialog = Adw.MessageDialog(transient_for=self, modal=True, heading=f"TV Cast {update['version']}", body=body)
+        text = updates.plain(update["notes"])
+        if text:
+            notes = Gtk.Label(label=text, wrap=True, xalign=0, selectable=True)
+            dialog.set_extra_child(Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=260,
+                                                      hscrollbar_policy=Gtk.PolicyType.NEVER, child=notes))
+        dialog.add_response("later", "Later")
+        dialog.add_response("go", "Update" if here else "Open the page")
+        dialog.set_response_appearance("go", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("go")
+        dialog.set_close_response("later")
+        dialog.connect("response", lambda _d, answer: answer == "go" and (
+            self._install_update(update) if here else Gtk.show_uri(self, update["page"], Gdk.CURRENT_TIME)))
+        dialog.present()
+
+    def _install_update(self, update):
+        if self.updating:
+            return
+        self.updating = True
+        self.stop_cast("Casting stopped for the update.")
+        self.toast("Downloading the update…")
+
+        def work():
+            path = None
+            try:
+                path = updates.download(update)
+                result = subprocess.run(updates.install_command(path, update), capture_output=True,
+                                        text=True, timeout=900, check=False)
+                if result.returncode in (126, 127):
+                    return "Update cancelled"
+                if result.returncode:
+                    lines = (result.stderr or result.stdout).strip().splitlines()
+                    return f"The update failed: {lines[-1] if lines else result.returncode}"
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                return f"The update failed: {e}"
+            finally:
+                if path:
+                    os.unlink(path)
+            return ""
+
+        def done(problem):
+            self.updating = False
+            if problem:
+                self.log(problem)
+                self.toast(problem)
+                return False
+            # Once this copy is gone, or the new one would only bring this window to the front
+            subprocess.Popen(["sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/tv-cast',
+                              "sh", str(os.getpid())], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.on_close()
+            self.get_application().quit()
+            return False
+        threading.Thread(target=lambda: GLib.idle_add(done, work()), daemon=True).start()
+
     def on_close(self, *_):
+        if self.updating:                # closing now would lose track of the installation
+            self.toast("The update is being installed. TV Cast opens again by itself.")
+            return True
         if self.phase != "idle":
             self.stop_cast("Closing")
         return False
@@ -666,12 +899,17 @@ class App(Adw.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID)
 
+        self.closing = None          # the thread that closes the picture on the TV
+
     def do_activate(self):
         (self.props.active_window or Window(self)).present()
 
 
 def main():
-    App().run(None)
+    app = App()
+    app.run(None)
+    if app.closing:                  # the window is gone; let the TV hear about it too
+        app.closing.join(5)
 
 
 if __name__ == "__main__":

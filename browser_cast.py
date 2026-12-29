@@ -20,7 +20,10 @@ def main():
         tv = {"ip": sys.argv[1], "name": sys.argv[1]}
     else:
         tvs = netcast.find_tvs()
-        tv = tvs[0] if tvs else netcast.last_tv()
+        last = netcast.last_tv()
+        if last and last.get("kind", "lg") != "lg":     # this one is for LG TVs only
+            last = None
+        tv = tvs[0] if tvs else last
         if not tv:
             sys.exit("No LG TV found on the network. Is it on?")
     log(f"TV: {tv['name']} ({tv['ip']})")
