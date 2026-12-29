@@ -45,7 +45,10 @@ export default class CastNoScanout extends Extension {
         if (want === this._inhibited)
             return;
         this._inhibited = want;
-        if (want)
+        const c = global.compositor;
+        if (c?.disable_unredirect)      // GNOME 48 moved it here
+            want ? c.disable_unredirect() : c.enable_unredirect();
+        else if (want)
             Meta.disable_unredirect_for_display(global.display);
         else
             Meta.enable_unredirect_for_display(global.display);

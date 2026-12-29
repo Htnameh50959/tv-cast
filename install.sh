@@ -209,6 +209,15 @@ install_extension() {
     fi
     if gnome-extensions enable "$EXT_UUID" >/dev/null 2>&1; then
         say "Extension enabled"
+    elif /usr/bin/python3 - "$EXT_UUID" <<'PY'
+import ast, subprocess, sys
+get = ["gsettings", "get", "org.gnome.shell", "enabled-extensions"]
+on = ast.literal_eval(subprocess.check_output(get, text=True).replace("@as ", "").strip())
+if sys.argv[1] not in on:
+    subprocess.check_call(["gsettings", "set", "org.gnome.shell", "enabled-extensions", str(on + [sys.argv[1]])])
+PY
+    then
+        say "The extension starts when you log out and back in"    # GNOME only finds new ones at login
     else
         EXT_LATER=1
     fi
