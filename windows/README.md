@@ -2,7 +2,7 @@
 
 This PC's screen and sound on an LG webOS TV.
 
-**Download `TVCast.exe` from the [releases page](https://github.com/Htnameh50959/tv-cast/releases)** and start it. Nothing to install. Windows 10 (2004) or 11, 64-bit.
+There is no ready-made download at the moment. Build it as described below. Windows 10 (2004) or 11, 64-bit.
 
 This is a first version: it has been tested with Wine on Linux, not yet on a Windows PC.
 
