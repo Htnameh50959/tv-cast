@@ -13,6 +13,44 @@ Shows this laptop's screen, and optionally its sound, on a TV over the home Wi-F
 - Puts your sound settings back when the cast stops, even if the app crashes.
 - Comes with an optional GNOME Shell extension that stops full-screen videos from freezing the cast.
 
+## Setup
+
+| | Linux | Windows | TV or phone |
+|---|---|---|---|
+| Needs | GNOME and PipeWire | Windows 10 (2004) or 11, 64-bit | the same network as the computer |
+| Download | [.deb package](https://github.com/Htnameh50959/tv-cast/releases/download/linux-v1.1.0/tv-cast_1.1.0_all.deb) | none at the moment: build it yourself | nothing to install |
+
+### Linux (Ubuntu 24.04, Mint 22, Debian 13 and newer)
+
+1. Download **[tv-cast_1.1.0_all.deb](https://github.com/Htnameh50959/tv-cast/releases/download/linux-v1.1.0/tv-cast_1.1.0_all.deb)**.
+2. Open a terminal in the folder it's in and run:
+
+   ```sh
+   sudo apt install ./tv-cast_1.1.0_all.deb
+   ```
+3. Log out and back in, so GNOME loads the extension that keeps full-screen videos from freezing on the TV.
+4. If you use a firewall, let the TV in: `sudo ufw allow 8090/tcp`
+5. Switch the TV on, open **TV Cast** from the app menu, pick the TV and click **Cast**.
+6. GNOME asks which screen to share: choose it and click **Share**. An LG or Samsung TV asks once too: press **OK** or **Allow** on its remote.
+
+* **Update:** click **Update** in TV Cast, or install the newer .deb.
+* **Remove:** `sudo apt remove tv-cast`
+* **Fedora and Arch:** use [`install.sh`](#install).
+
+### Windows
+
+There is no ready-made Windows download at the moment. You can build it from this folder with the .NET 10 SDK, in Git Bash or on Linux:
+
+```sh
+windows/build.sh
+```
+
+It casts to LG webOS TVs only, and has not been tested on a real Windows PC yet. First start and options: [windows/README.md](windows/README.md).
+
+### TV
+
+Nothing is installed on the TV. For a TV that isn't LG, Samsung or Chromecast, or for a phone or tablet, choose **Another device** and open the address TV Cast shows in its web browser.
+
 ## Requirements
 
 - Linux with **GNOME** and **PipeWire**. The screen is captured through `xdg-desktop-portal-gnome`.
